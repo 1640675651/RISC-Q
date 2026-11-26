@@ -160,6 +160,19 @@ case class SrlFifo[T <: Data](dataType: HardType[T], depth: Int) extends Compone
  * fmax-tuned gray/empty-tracker; `regHead` — the registered head stage (default on; `false` recovers the
  * direct async-read compare, one fewer register but a 6-level due cone).
  */
+object TimedQueue {
+  /** `True` while `q` holds an entry that has not popped yet — built in the queue's PARENT from the
+   *  queue's own io (an accepted push adds one, a pop removes one), so no queue impl changes and the
+   *  queues of a build without the switch unit stay untouched. Used for the core-idle condition of
+   *  the program switch (docs/soc/CoreSwitch.md): a queued entry is a pulse the outgoing job has not
+   *  played yet. */
+  def pending(q: TimedQueue[_ <: Data]): Bool = {
+    val count = Reg(UInt(log2Up(q.depth + 1) + 1 bits)) init 0
+    count := count + U(q.io.push.fire) - U(q.io.pop.valid)
+    count =/= 0
+  }
+}
+
 case class TimedQueue[T <: Data](
     dataType: HardType[T],
     timeWidth: Int,

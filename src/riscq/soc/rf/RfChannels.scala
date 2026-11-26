@@ -31,19 +31,23 @@ case class PulseDriveChannel(
     realOutput: Boolean,
     queueDepth: Int = 4,          // per-parameter TimedQueue depth (scheduled-ahead pulses per param)
     putAddrWidth: Int = 16,
-    useAligned: Boolean = false   // false = per-parameter lead-time TimedQueues (PulseGenerator);
+    useAligned: Boolean = false,  // false = per-parameter lead-time TimedQueues (PulseGenerator);
                                   // true = QubiC-style single combined params FIFO + SRL alignment
                                   // (PulseGeneratorAligned). Bit-identical pulse; trades alignment HW.
+    withBusy: Boolean = false     // export the queue/window busy level (the program switch's idle)
 ) extends Component with Channel {
+  require(!(withBusy && useAligned), "withBusy is implemented for the per-parameter PulseGenerator only")
   val N = batchSize; val w = dataWidth
   val io = new Bundle {
     val cmd       = slave  port Flow(Put(putAddrWidth))
     val timeBcast = in     port UInt(timeWidth bits)
     val memPort   = master port MemReadPort(Bits(N * 2 * w bits), envAddrWidth)
     val pulse     = master port Flow(ComplexBatch(N, w))
+    val busy      = withBusy generate (out port Bool())
   }
   def cmd = io.cmd; def timeBcast = io.timeBcast; def memPort = Some(io.memPort)
   def envLanes = N; def dacOut = Some(io.pulse); def carrier = None
+  override def busy: Option[Bool] = if (withBusy) Some(io.busy) else None
 
   val buf = PulseParamBuffer(PulseParamBufferParams(
     pulseNum = pulseNum, dataWidth = w, envAddrWidth = envAddrWidth, durWidth = durWidth,
@@ -54,7 +58,7 @@ case class PulseDriveChannel(
   val pgParams = PulseGeneratorParams(
     batchSize = N, dataWidth = w, timeWidth = timeWidth, addrWidth = envAddrWidth, durWidth = durWidth,
     memLatency = memLatency, prescaleAmp = prescaleAmp, saturate = saturate, phasorMethod = phasorMethod,
-    realOutput = realOutput, queueDepth = queueDepth)
+    realOutput = realOutput, queueDepth = queueDepth, withBusy = withBusy)
 
   // The generator's raw pulse (pre-dcOffset), captured here so the dcOffset stage below is shared
   // across both generator variants.
@@ -73,6 +77,7 @@ case class PulseDriveChannel(
     io.memPort.cmd.payload := pg.io.memPort.cmd.payload
     pg.io.memPort.rsp      := io.memPort.rsp
     rawPulse << pg.io.pulse
+    if (withBusy) io.busy := pg.io.busy
   } else {
     val pg = PulseGeneratorAligned(pgParams)
     pg.io.time := buf.io.time; pg.io.startTime := buf.io.startTime
@@ -136,7 +141,8 @@ case class DemodChannel(
     saturate: Boolean,
     phasorMethod: SinCosMethod,
     queueDepth: Int = 4,          // per-parameter TimedQueue depth (scheduled-ahead pulses per param)
-    putAddrWidth: Int = 16
+    putAddrWidth: Int = 16,
+    withBusy: Boolean = false     // export the queue/window busy level (the program switch's idle)
 ) extends Component with Channel {
   val N = batchSize; val w = dataWidth
   val io = new Bundle {
@@ -144,9 +150,11 @@ case class DemodChannel(
     val timeBcast = in     port UInt(timeWidth bits)
     val memPort   = master port MemReadPort(Bits(N * 2 * w bits), envAddrWidth)
     val carrier   = master port Flow(ComplexBatch(N, w))
+    val busy      = withBusy generate (out port Bool())
   }
   def cmd = io.cmd; def timeBcast = io.timeBcast; def memPort = Some(io.memPort)
   def envLanes = N; def dacOut = None; def carrier = Some(io.carrier)
+  override def busy: Option[Bool] = if (withBusy) Some(io.busy) else None
 
   val buf = PulseParamBuffer(PulseParamBufferParams(
     pulseNum = pulseNum, dataWidth = w, envAddrWidth = envAddrWidth, durWidth = durWidth,
@@ -157,7 +165,7 @@ case class DemodChannel(
   val pg = PulseGenerator(PulseGeneratorParams(
     batchSize = N, dataWidth = w, timeWidth = timeWidth, addrWidth = envAddrWidth, durWidth = durWidth,
     memLatency = memLatency, prescaleAmp = prescaleAmp, saturate = saturate, phasorMethod = phasorMethod,
-    realOutput = false, queueDepth = queueDepth))
+    realOutput = false, queueDepth = queueDepth, withBusy = withBusy))
   pg.io.time := buf.io.time; pg.io.startTime := buf.io.startTime
   pg.io.phase.valid := buf.io.phase.valid; pg.io.phase.payload := buf.io.phase.payload + buf.io.phaseOffset
   pg.io.amp << buf.io.amp; pg.io.addr << buf.io.addr
@@ -169,6 +177,7 @@ case class DemodChannel(
   // the carrier is the raw generator output (complex, zeroed outside the window) — no dcOffset stage.
   // valid AND payload are exported: `valid` is the scheduled window the decoder triggers on.
   io.carrier << pg.io.pulse
+  if (withBusy) io.busy := pg.io.busy
 
   /** per-buffer startTime, for the SoC/sim to observe the software-written schedule value. */
   def startTime: UInt = buf.startTime

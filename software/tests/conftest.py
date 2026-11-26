@@ -65,7 +65,7 @@ def sim_batches(request):
     fixture closure (directly or transitively, e.g. through `sub` / `remote` / `demod_phase`),
     so it never starts a simulator that the test did not ask for.
     """
-    names = [n for n in ("cosim", "cosim_2q1c") if n in request.fixturenames]
+    names = [n for n in ("cosim", "cosim_2q1c", "cosim_s2") if n in request.fixturenames]
     if not names:
         yield
         return
@@ -174,6 +174,21 @@ def cosim_dio(request):
     from riscq.sim import server
 
     drv = server.start(CONFIGS / "sim-dio.json", SW_ROOT / "build" / "sim-dio")
+    m = SocMap(SocParams.from_json(drv.sim.get_params()))
+    yield drv, m
+    server.stop(drv)
+
+
+@pytest.fixture(scope="session")
+def cosim_s2(request):
+    """A running verilator co-sim of the sim-2q-s2 build — sim-2q with two program slots per core
+    and the program switch unit (docs/soc/CoreSwitch.md): (CosimDriver, SocMap)."""
+    if not request.config.getoption("--cosim"):
+        pytest.skip("needs --cosim")
+    from riscq.map import SocMap, SocParams
+    from riscq.sim import server
+
+    drv = server.start(CONFIGS / "sim-2q-s2.json", SW_ROOT / "build" / "sim-2q-s2")
     m = SocMap(SocParams.from_json(drv.sim.get_params()))
     yield drv, m
     server.stop(drv)

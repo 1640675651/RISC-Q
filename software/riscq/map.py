@@ -167,6 +167,21 @@ class SocMap:
     HOST_DONE = 0x50                # read-only: bit i = core i set its CTRL_DONE since the last reset
     HOST_HOSTWIN_LO = 0x48          # host-buffer physical base[31:0]
     HOST_HOSTWIN_HI = 0x4C          # [7:0] = base[39:32], [31] = enable (0 at reset ⇒ funnel holds)
+    # program switch (mem_slots = 2 builds only; docs/soc/CoreSwitch.md)
+    HOST_RUN_MASK = 0x58            # r/w: run mask the next SWITCH_CMD carries (bit i = core i runs)
+    HOST_RUN_SLOT = 0x5C            # r/w: slot word the next SWITCH_CMD carries (bit i = core i's slot)
+    HOST_SWITCH_DELAY = 0x60        # r/w: armed switch: dspClk cycles from completion to the switch
+    HOST_SWITCH_CMD = 0x64          # w: 1 = switch now, 2 = arm, 3 = disarm (dropped while CMD_BUSY)
+    HOST_SWITCH_COUNT = 0x68        # r: switches so far; reading it latches the four time words
+    HOST_SWITCH_TIME_LO = 0x6C      # r: refTime on the first cycle the latest switch's cores ran
+    HOST_SWITCH_TIME_HI = 0x70
+    HOST_DONE_TIME_LO = 0x74        # r: refTime when the outgoing timeslice was all done
+    HOST_DONE_TIME_HI = 0x78
+    HOST_SWITCH_STATUS = 0x7C       # r: [0] armed, [1] switching, [15:8] acked seq, [23:16] issued seq,
+    #                                    [31] CMD_BUSY
+    HOST_ACTIVE_MASK = 0x80         # r: run mask in effect
+    HOST_ACTIVE_SLOT = 0x84         # r: slot word in effect
+    SWITCH_NOW, SWITCH_ARM, SWITCH_DISARM = 1, 2, 3
 
     LEAD = LEAD
 
@@ -176,7 +191,8 @@ class SocMap:
         n = len(p.cores)
 
         self.rob_width = ADC_BATCH * 32
-        self.mem_bytes = p.mem_depth * 4                   # unified I+D RAM bytes (uniform across cores)
+        self.mem_bytes = p.mem_depth * 4                   # unified I+D RAM bytes per program slot
+        self.mem_slots = p.mem_slots                       # program slots per core (slot s at s * mem_bytes)
         self.HOSTWIN_BYTES = 1 << p.hostwin_bits           # per-core host-window slice (16 MB at 24)
         self.rob_bytes = self.rob_width * p.rob_depth // 8
 
@@ -283,9 +299,12 @@ class SocMap:
             raise ValueError(f"core {core} out of range (have {len(self.params.cores)} cores)")
         return core
 
-    def imem(self, core: int) -> int:
-        """Host base of the core's unified I+D RAM window (CPU 0x80000000)."""
-        return self.core_mem_base + self._core(core) * self.core_stride
+    def imem(self, core: int, slot: int = 0) -> int:
+        """Host base of the core's unified I+D RAM window (CPU 0x80000000) — of program slot `slot`
+        on a two-slot build (the host addresses both slots physically, whichever one runs)."""
+        if not 0 <= slot < self.mem_slots:
+            raise ValueError(f"slot {slot} out of range (build has {self.mem_slots})")
+        return self.core_mem_base + self._core(core) * self.core_stride + slot * self.mem_bytes
 
     def gate_env(self, core: int) -> int:
         return self.env_base(self.params.core(core).index("gate"), core)
@@ -415,18 +434,19 @@ class SocMap:
         """Bytes the host result buffer must have: one 16 MB slice per core."""
         return len(self.params.cores) * self.HOSTWIN_BYTES
 
-    def to_host_addr(self, core: int, cpu_addr: int) -> int:
-        """Translate a core-local (CPU) RAM address into the core's host window."""
+    def to_host_addr(self, core: int, cpu_addr: int, slot: int = 0) -> int:
+        """Translate a core-local (CPU) RAM address into the core's host window (of program slot
+        `slot`: a program sees its slot at 0x80000000 whichever slot it runs from)."""
         if not MEM_BASE <= cpu_addr < MEM_BASE + self.mem_bytes:
             raise ValueError(f"cpu addr {cpu_addr:#x} outside RAM "
                              f"[{MEM_BASE:#x}, {MEM_BASE + self.mem_bytes:#x})")
-        return self.imem(core) + (cpu_addr - MEM_BASE)
+        return self.imem(core, slot) + (cpu_addr - MEM_BASE)
 
     # ── contract-test descriptors, generated from this object ──
     def entries(self) -> list[MapEntry]:
         out = []
         for c, cs in enumerate(self.params.cores):
-            out.append(MapEntry(f"core{c}_ram", self.imem(c), self.mem_bytes, "ram_rw"))
+            out.append(MapEntry(f"core{c}_ram", self.imem(c), self.mem_bytes * self.mem_slots, "ram_rw"))
             for j, ch in enumerate(cs.channels):
                 if ch.env_bytes:                            # bank-less kinds (dio) have no host window
                     out.append(MapEntry(f"core{c}_{ch.name}_env", self.env_base(j, c), ch.env_bytes,

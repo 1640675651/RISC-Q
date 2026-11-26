@@ -37,23 +37,24 @@ def set_host_window(drv, m: SocMap, base: int, enable: bool = True) -> None:
                 ((base >> 32) & 0xFF) | (0x80000000 if enable else 0))
 
 
-def load_program(drv, m: SocMap, core: int, image: Image) -> None:
-    """Block-write the flat image into the core's RAM window (load address 0x80000000)."""
-    drv.write_block(m.to_host_addr(core, image.entry), image.data)
+def load_program(drv, m: SocMap, core: int, image: Image, slot: int = 0) -> None:
+    """Block-write the flat image into the core's RAM window (load address 0x80000000), into program
+    slot `slot` on a two-slot build."""
+    drv.write_block(m.to_host_addr(core, image.entry, slot), image.data)
 
 
-def write_var(drv, m: SocMap, core: int, program: Program, name: str, value: int) -> None:
+def write_var(drv, m: SocMap, core: int, program: Program, name: str, value: int, slot: int = 0) -> None:
     """Write a named int32 global — before or during a run (the RAM host port is live)."""
-    drv.write32(m.to_host_addr(core, program.var_addr(name)), int(value) & 0xFFFFFFFF)
+    drv.write32(m.to_host_addr(core, program.var_addr(name), slot), int(value) & 0xFFFFFFFF)
 
 
-def read_var(drv, m: SocMap, core: int, program: Program, name: str) -> int:
+def read_var(drv, m: SocMap, core: int, program: Program, name: str, slot: int = 0) -> int:
     """Read a named global; returns the raw unsigned 32-bit value."""
-    return drv.read32(m.to_host_addr(core, program.var_addr(name)))
+    return drv.read32(m.to_host_addr(core, program.var_addr(name), slot))
 
 
 def read_array(drv, m: SocMap, core: int, program: Program, name: str,
-               n: int | None = None) -> np.ndarray:
+               n: int | None = None, slot: int = 0) -> np.ndarray:
     """Fetch a named array global as int32 (element count from the ELF symbol size, or only its
     first `n` elements)."""
     addr, size = program.var_addr(name), program.var_size(name)
@@ -61,7 +62,7 @@ def read_array(drv, m: SocMap, core: int, program: Program, name: str,
         raise ValueError(f"symbol {name!r} has size {size}, not an int32 array")
     if n is not None:
         size = min(size, 4 * int(n))
-    return np.frombuffer(drv.read_block(m.to_host_addr(core, addr), size), dtype="<i4").copy()
+    return np.frombuffer(drv.read_block(m.to_host_addr(core, addr, slot), size), dtype="<i4").copy()
 
 
 def read_host_array(drv, m: SocMap, core: int, program: Program, name: str,
@@ -136,11 +137,11 @@ def load_envelopes(drv, m: SocMap, core: int, program: Program) -> None:
             write_envelope(drv, m, core, channel, line0, lines)
 
 
-def park_core(drv, m: SocMap, core: int) -> None:
+def park_core(drv, m: SocMap, core: int, slot: int = 0) -> None:
     """Write a `j .` self-loop (0x6f) at the core's reset vector. Reset release boots ALL cores;
     a core whose RAM holds stale/garbage words would run wild (bus decode errors), so every core
     must hold either a program or this park word before the release."""
-    drv.write32(m.imem(core), 0x6F)
+    drv.write32(m.imem(core, slot), 0x6F)
 
 
 def poll_done(drv, m: SocMap, cores, timeout: int = 2_000_000) -> int:
@@ -396,3 +397,75 @@ def read_robs(drv, m: SocMap, nbytes: int | None = None) -> np.ndarray:
     """Diagnostic fetch of the shared readout trace BRAM (int32 lanes)."""
     nbytes = m.rob_bytes if nbytes is None else nbytes
     return np.frombuffer(drv.read_block(m.robs(), nbytes), dtype="<i4").copy()
+
+
+# ── program switch (two-slot builds, docs/soc/CoreSwitch.md) ──
+
+def _slot_word(slots: dict[int, int]) -> int:
+    return sum((1 << c) for c, sl in slots.items() if sl)
+
+
+def _switch_cmd(drv, m: SocMap, op: int, mask: int, slot_word: int, delay: int) -> int:
+    """Stage {mask, slot word, delay} and issue one switch command; returns its sequence number."""
+    st = drv.read32(m.host_ctrl + m.HOST_SWITCH_STATUS)
+    if st >> 31:
+        raise RuntimeError("switch unit still busy with the previous command")
+    drv.write32(m.host_ctrl + m.HOST_RUN_MASK, mask)
+    drv.write32(m.host_ctrl + m.HOST_RUN_SLOT, slot_word)
+    drv.write32(m.host_ctrl + m.HOST_SWITCH_DELAY, delay)
+    drv.write32(m.host_ctrl + m.HOST_SWITCH_CMD, op)
+    return (((st >> 16) & 0xFF) + 1) & 0xFF
+
+
+def switch_now(drv, m: SocMap, slots: dict[int, int]) -> int:
+    """Restart now: reset every core, then release the cores in `slots` ({core: slot}) together, each
+    from its slot; every other core stays in reset. Returns the command's sequence number."""
+    return _switch_cmd(drv, m, m.SWITCH_NOW, sum(1 << c for c in slots), _slot_word(slots), 0)
+
+
+def arm_switch(drv, m: SocMap, slots: dict[int, int], delay: int = 0) -> int:
+    """Arm a switch to `slots` ({core: slot}) that the hardware performs by itself `delay` dspClk
+    cycles after every core of the running timeslice is done and idle."""
+    return _switch_cmd(drv, m, m.SWITCH_ARM, sum(1 << c for c in slots), _slot_word(slots), delay)
+
+
+def disarm_switch(drv, m: SocMap) -> int:
+    """Cancel an armed switch. Once `wait_switch_ack` returns, `switch_status()['count']` says whether
+    it had already fired."""
+    return _switch_cmd(drv, m, m.SWITCH_DISARM, 0, 0, 0)
+
+
+def switch_status(drv, m: SocMap) -> dict:
+    """The switch unit's status. COUNT is read first: that latches the time words, so the times
+    belong to the switch `count` names."""
+    base = m.host_ctrl
+    count = drv.read32(base + m.HOST_SWITCH_COUNT)
+    rel = drv.read32(base + m.HOST_SWITCH_TIME_LO) | (drv.read32(base + m.HOST_SWITCH_TIME_HI) << 32)
+    done = drv.read32(base + m.HOST_DONE_TIME_LO) | (drv.read32(base + m.HOST_DONE_TIME_HI) << 32)
+    st = drv.read32(base + m.HOST_SWITCH_STATUS)
+    return {"count": count, "release_time": rel, "done_time": done, "armed": bool(st & 1),
+            "switching": bool(st & 2), "acked_seq": (st >> 8) & 0xFF, "issued_seq": (st >> 16) & 0xFF,
+            "cmd_busy": bool(st >> 31),
+            "active_mask": drv.read32(base + m.HOST_ACTIVE_MASK),
+            "active_slot": drv.read32(base + m.HOST_ACTIVE_SLOT)}
+
+
+def wait_switch_ack(drv, m: SocMap, seq: int, timeout: int = 1_000_000) -> dict:
+    """Wait until the switch unit has processed command `seq` (and is not mid-switch); returns the
+    status."""
+    t_end = None
+    while True:
+        s = switch_status(drv, m)
+        if s["acked_seq"] == seq and not s["switching"] and not s["cmd_busy"]:
+            return s
+        if hasattr(drv, "sim"):
+            t = drv.sim.batch_time()
+            t_end = t + timeout if t_end is None else t_end
+            if t > t_end:
+                raise TimeoutError(f"switch command {seq} not acked: {s}")
+            drv.sim.advance(64)
+        else:
+            if t_end is None:
+                t_end = _time.monotonic() + 1.0
+            if _time.monotonic() > t_end:
+                raise TimeoutError(f"switch command {seq} not acked: {s}")

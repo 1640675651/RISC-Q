@@ -227,26 +227,42 @@ case class TileLinkMemReadWriteFiber[T <: Data](port: MemReadWritePort[T], withO
  *  storage: Bram = 1 + outReg (2 with the output register); Uram = pipeNum + 2 (the template chains
  *  memreg + NBPIPE pipes + the dout register, one MORE stage than Bram+outReg at pipeNum = 1 — the
  *  latency-2 assumption here was exactly the bug that made every host/CPU read return the previous
- *  read's data once RiscvSoc switched to UltraRAM). */
-case class TileLinkCpuMemLogic[T <: Data](p: BusParameter, inPort: MemReadWritePort[T], latency: Int)
+ *  read's data once RiscvSoc switched to UltraRAM).
+ *
+ *  `withGrant` adds an `io.grant` input for a LOW-priority master sharing a RAM port with the CPU
+ *  (the host on a two-slot core's data port, docs/soc/CoreSwitch.md): a beat is accepted only on a
+ *  granted cycle (`a.ready := grant`), so the host waits for a cycle the CPU leaves free and the CPU
+ *  never sees a stall. Without it (the default) the logic is exactly the always-ready slave above. */
+case class TileLinkCpuMemLogic[T <: Data](p: BusParameter, inPort: MemReadWritePort[T], latency: Int,
+                                          withGrant: Boolean = false)
     extends Component {
   assert(p.beatMax == 1, "beatMax must be 1")
   val io = new Area {
-    val up   = slave  port Bus(p)
-    val port = master port cloneOf(inPort)
+    val up    = slave  port Bus(p)
+    val port  = master port cloneOf(inPort)
+    val grant = withGrant generate (in port Bool())
   }
   val a = io.up.a
   val d = io.up.d
   val isGet = Opcode.A.isGet(a.opcode)
 
   // Accept every beat and drive the RAM port combinationally. `a.ready := True` ⇒ `a.fire === a.valid`.
-  a.ready         := True
-  io.port.enable  := a.valid
+  // With a grant, only granted beats are accepted, and the RAM port is enabled only for those.
+  if (withGrant) {
+    a.ready        := io.grant
+    io.port.enable := a.valid && io.grant
+  } else {
+    a.ready        := True
+    io.port.enable := a.valid
+  }
   io.port.write   := !isGet
   io.port.address := a.address >> log2Up(p.dataBytes)   // bus byte-addr → RAM word index (widths match)
   if (p.withDataA) {
     io.port.wdata.assignFromBits(a.data)
     io.port.mask := a.mask
+  } else {                       // a read-only bus (fetch alone on its port, two-slot builds): never writes
+    io.port.wdata.assignFromBits(B(0, widthOf(io.port.wdata) bits))
+    io.port.mask := 0
   }
 
   // Response: the control follows the read latency so it lines up with `io.port.rdata` (one `d` per `a`,
@@ -267,8 +283,11 @@ case class TileLinkCpuMemLogic[T <: Data](p: BusParameter, inPort: MemReadWriteP
  *  only the slave logic is the stripped-down fixed-latency variant. Use this exclusively for the riscq
  *  CPU's instruction/data RAM, where the masters never back-pressure the d-channel. `latency` must be
  *  the storage's exact read latency (see [[TileLinkCpuMemLogic]]). */
-case class TileLinkCpuMemFiber[T <: Data](port: MemReadWritePort[T], latency: Int) extends Area {
+case class TileLinkCpuMemFiber[T <: Data](port: MemReadWritePort[T], latency: Int, withGrant: Boolean = false)
+    extends Area {
   val up = Node.up()
+  /** with `withGrant`: high on the cycles this master may use the RAM port (driven by the parent) */
+  val grant = withGrant generate Bool()
 
   val dataBytes = math.pow(2, log2Up(port.dataType.getBitsWidth / 8)).toInt
   val thread = Fiber build new Area {
@@ -284,9 +303,10 @@ case class TileLinkCpuMemFiber[T <: Data](port: MemReadWritePort[T], latency: In
       .copy(addressWidth = port.addressWidth + log2Up(dataBytes), dataWidth = dataBytes * 8)
     up.s2m.none()
 
-    val logic = TileLinkCpuMemLogic(up.bus.p, port, latency)
+    val logic = TileLinkCpuMemLogic(up.bus.p, port, latency, withGrant)
     logic.io.port <> port
     logic.io.up << up.bus
+    if (withGrant) logic.io.grant := grant
 
     up.bus.get.simPublic
   }

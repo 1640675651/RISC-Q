@@ -139,10 +139,13 @@ class SocSpec:
     wr_marker_dac: int | None = None  # spare DAC carrying the sync marker
     board: int = 0                    # this board's id in the system (0 = the barrier root)
     boards: int = 1                   # boards in the system (> 1 rides the WR lane)
+    mem_slots: int = 1                # program slots per core RAM + the switch unit (docs/soc/CoreSwitch.md)
 
     def __post_init__(self):
         if not self.cores:
             raise ValueError("a SocSpec needs at least one core")
+        if self.mem_slots not in (1, 2):
+            raise ValueError(f"mem_slots {self.mem_slots}: one or two program slots per core")
         if self.wr_marker_dac is not None and not (self.with_white_rabbit and 0 <= self.wr_marker_dac < self.dac_num):
             raise ValueError(f"wr_marker_dac={self.wr_marker_dac} needs with_white_rabbit and a valid DAC id")
         if not (0 <= self.board < self.boards <= 16) or (self.boards > 1 and not self.with_white_rabbit):
@@ -202,7 +205,8 @@ class SocSpec:
         known = {"name", "qubit_num", "dac_num", "adc_num", "mem_depth", "env_depth", "rob_depth",
                  "gate_pulse_num", "gate_interp", "readout_interp", "demod_interp", "link_pipe",
                  "with_mul", "dsp_freq_hz", "hostwin_bits", "queue_depth", "adc_pipe",
-                 "dac_map", "adc_map", "with_white_rabbit", "wr_marker_dac", "board", "boards"}
+                 "dac_map", "adc_map", "with_white_rabbit", "wr_marker_dac", "board", "boards",
+                 "mem_slots"}
         unknown = set(raw) - known
         if unknown:
             raise ValueError(f"unknown SocParams fields: {sorted(unknown)}")
@@ -234,7 +238,8 @@ class SocSpec:
                    rob_depth=int(raw.get("rob_depth", 1024)), adc_pipe=int(raw.get("adc_pipe", 3)),
                    with_white_rabbit=bool(raw.get("with_white_rabbit", False)),
                    wr_marker_dac=(int(raw["wr_marker_dac"]) if raw.get("wr_marker_dac") is not None else None),
-                   board=int(raw.get("board", 0)), boards=int(raw.get("boards", 1)))
+                   board=int(raw.get("board", 0)), boards=int(raw.get("boards", 1)),
+                   mem_slots=int(raw.get("mem_slots", 1)))
 
     def to_json(self) -> str:
         """The canonical channel-list form (what the remote runner ships; `from_json` reads it back)."""
@@ -254,6 +259,7 @@ class SocSpec:
                "adc_pipe": self.adc_pipe,
                "with_white_rabbit": self.with_white_rabbit, "wr_marker_dac": self.wr_marker_dac,
                "board": self.board, "boards": self.boards,
+               **({"mem_slots": self.mem_slots} if self.mem_slots != 1 else {}),
                "cores": [{"name": c.name, "role": c.role, "mem_depth": c.mem_depth,
                           "with_mul": c.with_mul, "queue_depth": c.queue_depth,
                           "channels": [chan(ch) for ch in c.channels]} for c in self.cores]}

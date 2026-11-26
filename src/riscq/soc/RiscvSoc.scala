@@ -9,7 +9,7 @@ import spinal.lib.bus.tilelink
 import spinal.lib.bus.tilelink.fabric.{Node, MasterBus}
 import spinal.lib.bus.misc.SizeMapping
 import riscq.memory.{Bram, HalfUram, Uram}
-import riscq.soc.fabric.{RiscqFiber, TileLinkCpuMemFiber, MemMapFiber}
+import riscq.soc.fabric.{RiscqFiber, TileLinkCpuMemFiber, MemMapFiber, SlotMemMux}
 import riscq.soc.rf.{TimeMemMap, DoneMemMap}
 import riscq.soc.spec.SocSpecMap
 import riscq.soc.link.{PutBridge, EventLink, EventFifoSink, ReadoutResultSink, LatestSink, MailboxSink, SinkSpec, Put, HostCmd, HostWindowBridge}
@@ -64,9 +64,15 @@ case class RiscvSoc(
     // host-load master params (the BRAM slow-port image load). Must match what the parent's host fabric
     // presents to `iLoad` (source-id width included), so keep it a single shared definition.
     hostLoadM2s: tilelink.M2sParameters = RiscvSoc.defaultHostLoadM2s,
-    testTapM2s: tilelink.M2sParameters = RiscvSoc.defaultTestTapM2s
+    testTapM2s: tilelink.M2sParameters = RiscvSoc.defaultTestTapM2s,
+    // program slots in the RAM (docs/soc/CoreSwitch.md): `memDepth` is ONE slot's depth; with 2 the RAM
+    // is twice as deep, the core sees the slot `slot` selects, and the host moves to the data port.
+    memSlots: Int = 1
 ) extends Component {
   val memOffset = 0x80000000L
+  require(memSlots == 1 || memSlots == 2, s"memSlots $memSlots: one or two program slots")
+  val slotted    = memSlots > 1
+  val totalDepth = memDepth * memSlots
 
   // ── IO boundary ──
   val time     = in  port UInt(timeWidth bits)        // shared batch-time broadcast
@@ -74,6 +80,14 @@ case class RiscvSoc(
   val resultIn = slave  port Flow(Put(EventLink.inboxAddrWidth)) // the up-link: puts into the inbox (sinks)
   val hostCmd  = master port Stream(HostCmd(hostWinAddrWidth))    // posted result writes → host window
   val done     = out port Bool()                     // run-completion flag → host
+  // two-slot builds: the slot the core runs from; the switch unit changes it only while this core is
+  // held in reset, so it is a static level whenever the core runs.
+  val slot     = slotted generate (in port UInt(log2Up(memSlots) bits))
+  // two-slot builds: this core's own reset (the switch unit's run mask), entering as a port of the same
+  // name in every core so the cores stay one shared module. The CPU-side logic below runs in `coreCd` —
+  // `riscqCd` itself on one-slot builds.
+  val coreReset = slotted generate (in port Bool())
+  val coreCd    = if (slotted) ClockDomain.current.copy(reset = coreReset) else riscqCd   // same clock object ⇒ synchronous to dspCd (no fabric CDC)
 
   def getPipe[T <: Data](data: T, cycles: Int): T = {
     var res = data
@@ -88,7 +102,7 @@ case class RiscvSoc(
   // RiscvSoc elaborates in its parent's clock domain (the dsp clock) — that implicit `ClockDomain.current`
   // is the single clock for the BRAM, the instruction arbiter and the `iLoad` slave-IO. `riscqCd` (same
   // clock, core reset) is passed in and wraps only the CPU + control fibers below.
-  val riscqFiber = riscqCd(RiscqFiber(plugins))
+  val riscqFiber = coreCd(RiscqFiber(plugins))
   // CPU instruction/data RAM: block RAM by default, UltraRAM with `useUram`. Both expose the same two
   // true-dual-port read/write ports (port0/port1, here single-clock in the implicit dsp domain).
   // Only DEEP memories (memDepth > 4096) use a HalfUram: it packs two 32-bit words per 64-bit UltraRAM
@@ -103,30 +117,42 @@ case class RiscvSoc(
   // return the *previous* read's data; caught by the co-sim contract test + PulseTableSocCpuSim.)
   val uramPipeNum = 1
   val (mem, memPort0, memPort1, memReadLatency) = if (useUram) {
-    if (memDepth > 4096) {
+    if (totalDepth > 4096) {
       require(memWidth == 32, s"HalfUram-backed CPU RAM is 32-bit only, got memWidth=$memWidth")
-      val uram = HalfUram(addressWidth = log2Up(memDepth), pipeNum = uramPipeNum)
+      val uram = HalfUram(addressWidth = log2Up(totalDepth), pipeNum = uramPipeNum)
       (uram, uram.io.port0, uram.io.port1, uramPipeNum + 2)
     } else {
-      val uram = Uram(Bits(memWidth bits), addressWidth = log2Up(memDepth), pipeNum = uramPipeNum)
+      val uram = Uram(Bits(memWidth bits), addressWidth = log2Up(totalDepth), pipeNum = uramPipeNum)
       (uram, uram.io.port0, uram.io.port1, uramPipeNum + 2)
     }
   } else {
-    val bram = Bram(Bits(memWidth bits), depth = memDepth,
+    val bram = Bram(Bits(memWidth bits), depth = totalDepth,
       fastCd = ClockDomain.current, slowCd = ClockDomain.current, outReg = memOutReg)
     (bram, bram.io.port0, bram.io.port1, 1 + memOutReg.toInt)
   }
   mem.setName("mem").addAttribute("KEEP_HIERARCHY", "TRUE")
 
+  // two-slot builds: the port steering between the CPU's two ports, the host and the RAM (fetch alone
+  // on port 1; CPU data with strict priority over the host on port 0). `slotReg` is the core-local
+  // copy of the slot select that drives the RAM's top address bit.
+  val slotMux = slotted generate {
+    val m = SlotMemMux(memWidth, log2Up(memDepth), memSlots, memWidth / 8)
+    m.io.mem0 <> memPort0
+    m.io.mem1 <> memPort1
+    m
+  }
+  val slotReg = slotted generate RegNext(slot)
+  if (slotted) slotMux.io.slot := slotReg
+
   // The data bus already carries the posted-store adapter inside RiscqFiber (on the DataMemBus, ahead of
   // its Tilelink bridge), so the fabric just decodes the resulting Tilelink master.
-  val dMemPortDec = riscqCd(Node())
+  val dMemPortDec = coreCd(Node())
   dMemPortDec at 0 of riscqFiber.dBus
-  val dBusFiber = riscqCd(TileLinkCpuMemFiber(memPort0, latency = memReadLatency))
+  val dBusFiber = coreCd(TileLinkCpuMemFiber(if (slotted) slotMux.io.cpuD else memPort0, latency = memReadLatency))
   dBusFiber.up at memOffset of dMemPortDec
 
   // optional test tap: a second master into the data-bus decode (the sim drives dTap.node.bus directly).
-  val dTap = withTestTap generate riscqCd(new MasterBus(testTapM2s))
+  val dTap = withTestTap generate coreCd(new MasterBus(testTapM2s))
   if (withTestTap) dMemPortDec at 0 of dTap.node
 
   // instruction fetch + host image-load share the BRAM slow port through an arbiter; the host enters on
@@ -134,16 +160,26 @@ case class RiscvSoc(
   // / BRAM slow port — so there is NO clock crossing inside this hard Component: the parent puts the
   // host→dsp CDC on the fabric arc that drives iLoad (see `RiscqRfWithPulseTableFiber.iMemLoad`),
   // keeping it out of the per-core pblock.
+  //
+  // Two-slot builds split them instead: fetch owns port 1, and the host enters the data port through
+  // a granted slave (`hostMemFiber`) that only takes the cycles the CPU's data side leaves free — so
+  // host traffic during a run never delays an instruction (docs/soc/CoreSwitch.md).
   val iLoad = new MasterBus(hostLoadM2s)
   val iMemPortArb = Node()
   iMemPortArb at memOffset of riscqFiber.iBus
-  iMemPortArb at 0 of iLoad.node
-  val iBusFiber = TileLinkCpuMemFiber(memPort1, latency = memReadLatency)
+  if (!slotted) iMemPortArb at 0 of iLoad.node
+  val iBusFiber = TileLinkCpuMemFiber(if (slotted) slotMux.io.cpuI else memPort1, latency = memReadLatency)
   iBusFiber.up at 0 of iMemPortArb
+  val hostMemFiber = slotted generate {
+    val f = TileLinkCpuMemFiber(slotMux.io.host, latency = memReadLatency, withGrant = true)
+    f.grant := slotMux.io.hostGrant
+    f.up at 0 of iLoad.node
+    f
+  }
 
   // ── control block: time (+ the core-local readout-result sink, added after the bridge) ──
-  val memMapFiber = riscqCd(MemMapFiber(addressWidth = 22, dataWidth = 32))
-  val ctrlTime    = riscqCd(getPipe(time, 1))
+  val memMapFiber = coreCd(MemMapFiber(addressWidth = 22, dataWidth = 32))
+  val ctrlTime    = coreCd(getPipe(time, 1))
   val timeMemMap  = TimeMemMap(ctrlTime); memMapFiber.addMapping(timeMemMap.mapping)
   // Completion flag: the firmware's last store sets it, the host reads it in the
   // SoC's host control block — so a completion poll never touches the RAM port that instruction fetch
@@ -151,11 +187,11 @@ case class RiscvSoc(
   // clear. Two `riscqCd` stages before the port keep the hard-Component IO boundary a short arc; the
   // consumer is a `hostCd` BufferCC across an asynchronous clock group, so nothing here is timed
   // against the 500 MHz path — the level just has to arrive within a poll interval.
-  val doneMemMap  = riscqCd(DoneMemMap()); memMapFiber.addMapping(doneMemMap.mapping)
-  done := riscqCd(RegNext(RegNext(doneMemMap.done, False), False))
+  val doneMemMap  = coreCd(DoneMemMap()); memMapFiber.addMapping(doneMemMap.mapping)
+  done := coreCd(RegNext(RegNext(doneMemMap.done, False), False))
 
   // ── posted-link bridge + core-local readout-result sink (riscqCd) ──
-  val posted = riscqCd { new Composite(this, "posted") {
+  val posted = coreCd { new Composite(this, "posted") {
     val bridge = PutBridge(putAddrWidth)
     // the put window at 0x10000: node · 0x10000 + offset — nodes 0..15 are this core's own channels
     // (one 0x10000 sub-window each), nodes ≥ 16 are system units the parent

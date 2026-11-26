@@ -28,7 +28,8 @@ case class TimedDio(
     timeWidth: Int = 32,
     durWidth: Int = 16,
     queueDepth: Int = 4,
-    putAddrWidth: Int = 16
+    putAddrWidth: Int = 16,
+    withBusy: Boolean = false     // export the queue busy level (the program switch's idle)
 ) extends Component with Channel {
   val lines = 16                      // the buffer's 16-bit mask/value fields
   val io = new Bundle {
@@ -39,6 +40,7 @@ case class TimedDio(
     val event     = master port Flow(Bits(2 * lines bits))   // {changed, levels} on any input change
     val eventTime = out   port UInt(timeWidth bits)          // the batch the changed sample was taken
     val time      = out   port UInt(timeWidth bits)          // the buffer's local time copy (sims align on it)
+    val busy      = withBusy generate (out port Bool())
   }
   def cmd = io.cmd; def timeBcast = io.timeBcast
   def memPort = None; def envLanes = 0; def dacOut = None; def carrier = None
@@ -65,6 +67,8 @@ case class TimedDio(
     outReg := (outReg & ~queue.io.pop.payload.mask) | (queue.io.pop.payload.value & queue.io.pop.payload.mask)
   }
   io.dout := outReg
+  if (withBusy) io.busy := RegNext(TimedQueue.pending(queue)) init True
+  override def busy: Option[Bool] = if (withBusy) Some(io.busy) else None
 
   // ── input edges → events with the sample's batch time ──
   val inReg  = RegNext(io.din) init 0

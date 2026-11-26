@@ -67,8 +67,10 @@ case class SocSpec(
     withWhiteRabbit: Boolean = false,     // White Rabbit node window + phy ports (docs/wr/WrNode.md)
     wrMarkerDac: Option[Int] = None,      // spare DAC carrying the sync marker (docs/wr/SyncMarker.md)
     board: Int = 0,                       // this board's id in the system (0 = the barrier root)
-    boards: Int = 1                       // boards in the system (> 1 needs the WR lane: docs/soc/PutLane.md)
+    boards: Int = 1,                      // boards in the system (> 1 needs the WR lane: docs/soc/PutLane.md)
+    memSlots: Int = 1                     // program slots per core RAM (docs/soc/CoreSwitch.md); 1 = no switch unit
 ) {
+  require(memSlots == 1 || memSlots == 2, s"mem_slots $memSlots: one or two program slots per core")
   require(0 <= board && board < boards && boards <= 16, s"board $board of $boards")
   require(boards == 1 || withWhiteRabbit, "a multi-board system carries its puts on the White Rabbit lane")
   require(wrMarkerDac.forall(d => withWhiteRabbit && d >= 0 && d < dacNum),
@@ -171,7 +173,7 @@ object SocSpec {
     SocSpec(o("name").str, o("dsp_freq_hz").num, intOr(o, "dac_num", 16), intOr(o, "adc_num", 16),
       intOr(o, "link_pipe", 4), intOr(o, "hostwin_bits", 24), intOr(o, "rob_depth", 1024),
       intOr(o, "adc_pipe", 3), cores, boolOr(o, "with_white_rabbit", false), optInt(o, "wr_marker_dac"),
-      intOr(o, "board", 0), intOr(o, "boards", 1))
+      intOr(o, "board", 0), intOr(o, "boards", 1), intOr(o, "mem_slots", 1))
   }
 
   /** The SocParams form: `qubit_num` identical qubit cores of gate / ro / demod channels (the python
@@ -195,7 +197,7 @@ object SocSpec {
     SocSpec(o("name").str, o("dsp_freq_hz").num, o("dac_num").num.toInt, o("adc_num").num.toInt,
       o("link_pipe").num.toInt, intOr(o, "hostwin_bits", 24), intOr(o, "rob_depth", 1024),
       intOr(o, "adc_pipe", 3), cores, boolOr(o, "with_white_rabbit", false), optInt(o, "wr_marker_dac"),
-      intOr(o, "board", 0), intOr(o, "boards", 1))
+      intOr(o, "board", 0), intOr(o, "boards", 1), intOr(o, "mem_slots", 1))
   }
 }
 
@@ -253,6 +255,9 @@ case class SocSpecMap(spec: SocSpec) {
   val hostCtrlBase = (2 + nSlots) * regionSize
   val wrBase = (3 + nSlots) * regionSize        // White Rabbit node window (withWhiteRabbit builds)
 
+  for (c <- spec.cores)
+    require(c.memDepth * 4 * spec.memSlots <= coreStride,
+      s"core '${c.name}': ${spec.memSlots} slot(s) of ${c.memDepth} words overflow the ${coreStride}-byte core window")
   def coreMemOffset(core: Int): Int = coreMemBase + core * coreStride
   def envOffset(core: Int, j: Int): Int = {
     require(j < spec.cores(core).channels.length, s"core $core has no channel $j")
@@ -271,7 +276,7 @@ case class SocSpecMap(spec: SocSpec) {
   /** The contract-test descriptors, in the python `SocMap.entries()` order and naming. */
   def entries: Seq[(String, Int, Int, String)] = {
     val perCore = spec.cores.zipWithIndex.flatMap { case (c, i) =>
-      (s"core${i}_ram", coreMemOffset(i), c.memDepth * 4, "ram_rw") +:
+      (s"core${i}_ram", coreMemOffset(i), c.memDepth * 4 * spec.memSlots, "ram_rw") +:
         c.channels.zipWithIndex.filter(_._1.envBytes > 0).map { case (ch, j) =>
           (s"core${i}_${ch.name}_env", envOffset(i, j), ch.envBytes, s"env_${ch.name}") }
     }

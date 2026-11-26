@@ -31,10 +31,12 @@ case class PulseGeneratorParams(
                                  // correction, 2 DSP, 8 pipeline stages, 1 BRAM — shorter regenCycles
                                  // (N+10 vs N+21/22) and fewer LUTs at the cost of 1 BRAM36 + 2 DSP48E2.
     ,
-    realOutput: Boolean = false  // when only the real pulse lane is consumed (e.g. a real DAC), drive
+    realOutput: Boolean = false, // when only the real pulse lane is consumed (e.g. a real DAC), drive
                                  // io.pulse.im = 0 so synthesis prunes each envelope ComplexMul's
                                  // imag-output multiply (3→2 DSP/lane) — even inside a KEEP_HIERARCHY
                                  // fence, since the dead output is then intra-block.
+    withBusy: Boolean = false    // export io.busy: a queue holds an unplayed entry or a window is open
+                                 // (the program switch's idle condition, docs/soc/CoreSwitch.md)
 ) {
   require(isPow2(batchSize), "batchSize must be a power of two")
   require(dataWidth >= 2 && timeWidth >= 3 && addrWidth >= 1 && durWidth >= 1)
@@ -70,6 +72,7 @@ case class PulseGenerator(p: PulseGeneratorParams) extends Component {
     val dur       = slave port Flow(UInt(p.durWidth bits))    // batches; pulse window length
     val memPort   = master port MemReadPort(Bits(N * 2 * w bits), p.addrWidth)
     val pulse     = master port Flow(ComplexBatch(N, w))
+    val busy      = p.withBusy generate (out port Bool())
   }
 
   // ── sub-blocks (instantiated first so their exported latencies drive the lead times) ──
@@ -153,6 +156,12 @@ case class PulseGenerator(p: PulseGeneratorParams) extends Component {
   val activeReg = RegNext(active) init (False)
   activeReg.addAttribute("max_fanout", 16)
   io.pulse.valid := activeReg
+
+  // busy: an unplayed queue entry, or a window still open (registered; the switch unit adds margin)
+  if (p.withBusy) {
+    val queues = Seq(ampQ, phaseQ, freqCQ, freqPQ, addrQ, durQ)
+    io.busy := RegNext(queues.map(TimedQueue.pending(_)).reduce(_ || _) || active || activeReg) init True
+  }
   for (k <- 0 until N) {
     io.pulse.payload(k).re := activeReg ? RegNext(envMuls(k).io.rsp.payload.re) | S(0, w bits)
     // realOutput: tie imag to 0 so the dead envMul imag-output multiply is pruned; else carry it.

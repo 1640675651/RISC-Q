@@ -23,4 +23,7 @@ trait Channel extends Component {
   /** the channel's up-link reporter, for kinds that own one (the demod's is built by the shell, from the
     * decoder it feeds) */
   def event: Option[EventSource] = None
+  /** builds with the program switch: high while the channel still has scheduled work queued or playing
+    * (docs/soc/CoreSwitch.md) */
+  def busy: Option[Bool] = None
 }

@@ -130,6 +130,15 @@ class PulseTableSoc(
   val riscqReset = Bool()
   val riscqCd    = ClockDomain(dspCd.readClockWire, riscqReset)
 
+  // ── program switch (docs/soc/CoreSwitch.md): two-slot builds give every core its OWN reset, driven by
+  // the switch unit's run mask, so a switch can start any subset of cores on the same edge, each from
+  // its own slot. `riscqReset` then stays the shared reset of the hub (pulsed at every switch).
+  // One-slot builds keep the single shared `riscqCd` and no switch unit — the RTL is unchanged. ──
+  val slotted    = spec.memSlots > 1
+  val coreResets = slotted generate Vec.fill(qubitNum)(Bool())
+  val coreCds    = (0 until qubitNum).map(i =>
+    if (slotted) ClockDomain(dspCd.readClockWire, coreResets(i)) else riscqCd)
+
   // WR sync-marker drive for the spare DAC: pre-declared so the dspCd DAC combine (inside
   // riscqArea) can consume it — the WrNode that drives it is created after riscqArea (it needs
   // riscqArea.refTime). Assigned in the White Rabbit section below.
@@ -182,10 +191,10 @@ class PulseTableSoc(
       withMul = core.withMul)
     val riscqCores = spec.cores.toList.zipWithIndex.map { case (core, i) =>
       RiscqRfWithPulseTableFiber(
-        spec = core, plugins = cp(core).plugins(), dspCd = dspCd, hostCd = hostCd, riscqCd = riscqCd,
+        spec = core, plugins = cp(core).plugins(), dspCd = dspCd, hostCd = hostCd, riscqCd = coreCds(i),
         time = coreTimes(i), chanTime = chanTimes(i), batchSize = N, dataWidth = w, adcBatch = adcBatch,
         linkPipe = linkPipe, hostWinAddrWidth = hostWinAddrWidth,
-        withTestTap = withTest) }
+        withTestTap = withTest, memSlots = spec.memSlots, withIdle = slotted) }
 
     // floorplan: keep each core's RiscvSoc a hard synth boundary so opt can't merge logic across the
     // identical cores into a MUXF7/F8 macro that straddles two per-core pblocks. The shared host AXI fans
@@ -204,6 +213,17 @@ class PulseTableSoc(
       mine.valid   := hub.out.valid && hub.out.payload.mask(i)
       mine.payload := hub.out.payload.put
       core.hubIn << core.getPipe(mine, linkPipe)
+    }
+
+    // ── the switch unit: completion from every core's `done` + `idle`, the slot word out to the cores
+    // (one register per core; the slot only changes inside a switch's hold, long before release) ──
+    val switch = slotted generate {
+      val sw = CoreSwitch(qubitNum)
+      sw.io.done    := Vec(riscqCores.map(_.done)).asBits
+      sw.io.idle    := Vec(riscqCores.map(_.idle)).asBits
+      sw.io.refTime := refTime
+      for ((core, i) <- riscqCores.zipWithIndex) core.slot := RegNext(sw.io.slot(i).asUInt)
+      sw
     }
 
     // host fan-out: per-core instruction memory + every write-only envelope bank wire DIRECT to their
@@ -325,7 +345,16 @@ class PulseTableSoc(
   // shim's FIFO — must come up held in reset until the host releases them, otherwise they run with
   // uninitialised state before the first host reset pulse (a posted store would drain a garbage entry).
   val riscqResetBuf = dspCd(RegNext(bufferedReset | io.dspRst) init True)
-  riscqReset := dspCd(RegNext(riscqResetBuf) init True)
+  if (!slotted) riscqReset := dspCd(RegNext(riscqResetBuf) init True)
+  else {
+    // the legacy level still holds every core (and the hub); a switch's hold resets every core and the
+    // hub; outside a switch a core runs only while its run-mask bit is set. One register per core,
+    // all fed from dspCd registers, so the released cores leave reset on the same edge.
+    val sw = riscqArea.switch.io
+    riscqReset := dspCd(RegNext(riscqResetBuf | sw.hold) init True)
+    for (i <- 0 until qubitNum)
+      coreResets(i) := dspCd(RegNext(riscqResetBuf | sw.hold | !sw.runMask(i)) init True)
+  }
 
   val timeOffset = Reg(UInt(64 bit)) init 0
   riscqArea.timeOffset := dspCd(BufferCC(timeOffset))
@@ -352,6 +381,87 @@ class PulseTableSoc(
   for ((core, i) <- riscqArea.riscqCores.zipWithIndex) doneHostCd(i) := BufferCC(core.done, False)
   val hubMismatchHostCd = BufferCC(riscqArea.hub.countMismatch, False)   // sticky until riscqReset
 
+  // ── program switch: host registers and the two clock crossings (docs/soc/CoreSwitch.md) ──
+  // host → dsp: one command at a time, its data held stable in `cmd` while `cmdToggle` crosses (a deeper
+  // synchroniser than the data's, so the data has settled when the toggle lands); the dsp side echoes
+  // the toggle back as the ack. dsp → host: the switch unit's whole status as one snapshot, republished
+  // after every change once the host has taken the previous one, so every field the host sees comes
+  // from the same instant.
+  val switchHost = slotted generate new Area {
+    val n          = qubitNum
+    val stageMask  = Reg(Bits(n bits)) init B(n bits, default -> True)   // RUN_MASK for the next command
+    val stageSlot  = Reg(Bits(n bits)) init 0                            // RUN_SLOT for the next command
+    val stageDelay = Reg(UInt(32 bits)) init 0                           // SWITCH_DELAY (armed switches)
+    val cmd        = Reg(CoreSwitchCmd(n))
+    cmd.op.init(0); cmd.mask.init(B(n bits, default -> True)); cmd.slot.init(0); cmd.delay.init(0); cmd.seq.init(0)
+    val cmdToggle  = Reg(Bool()) init False
+    val cmdAck     = Bool()
+    val cmdBusy    = cmdToggle =/= BufferCC(cmdAck, False)
+    val cmdWrite   = Bool()                        // a host write to SWITCH_CMD this cycle
+    val cmdWriteOp = UInt(2 bits)                  // its data[1:0]
+    cmdWrite := False
+    when(cmdWrite && !cmdBusy && cmdWriteOp =/= 0) {
+      cmd.op    := cmdWriteOp
+      cmd.mask  := stageMask
+      cmd.slot  := stageSlot
+      cmd.delay := stageDelay
+      cmd.seq   := cmd.seq + 1
+      cmdToggle := !cmdToggle
+    }
+
+    val pubToggle = Bool()                         // from the dsp publisher
+    val pubData   = CoreSwitchStatus(n)
+    val pubSync   = BufferCC(pubToggle, False, bufferDepth = 4)
+    val dataSync  = BufferCC(pubData)
+    val pubAck    = Reg(Bool()) init False
+    val live      = Reg(CoreSwitchStatus(n))
+    live.count.init(0); live.releaseTime.init(0); live.doneTime.init(0); live.armed.init(False)
+    live.busy.init(False); live.ackSeq.init(0); live.runMask.init(B(n bits, default -> True)); live.slot.init(0)
+    when(pubSync =/= pubAck) {
+      live   := dataSync
+      pubAck := pubSync
+    }
+    // reading SWITCH_COUNT latches the two times, so COUNT then the time words read one consistent switch
+    val snap        = Bool()
+    snap := False
+    val snapRelease = Reg(UInt(64 bits)) init 0
+    val snapDone    = Reg(UInt(64 bits)) init 0
+    when(snap) {
+      snapRelease := live.releaseTime
+      snapDone    := live.doneTime
+    }
+    val statusWord = Bits(32 bits)
+    statusWord := 0
+    statusWord(0)            := live.armed
+    statusWord(1)            := live.busy
+    statusWord(15 downto 8)  := live.ackSeq.asBits
+    statusWord(23 downto 16) := cmd.seq.asBits
+    statusWord(31)           := cmdBusy
+  }
+  val switchDsp = slotted generate dspCd { new Area {
+    val sw = riscqArea.switch.io
+    // command in
+    val cmdToggle = BufferCC(switchHost.cmdToggle, False, bufferDepth = 4)
+    val cmdData   = BufferCC(switchHost.cmd)
+    val cmdPrev   = RegNext(cmdToggle) init False
+    sw.cmd.valid   := cmdToggle =/= cmdPrev
+    sw.cmd.payload := cmdData
+    switchHost.cmdAck := cmdPrev
+    // status out
+    val pubToggle = Reg(Bool()) init False
+    val pubData   = Reg(CoreSwitchStatus(qubitNum))
+    val pubDirty  = Reg(Bool()) init True
+    val pubFree   = pubToggle === BufferCC(switchHost.pubAck, False)
+    when(pubFree && pubDirty) {
+      pubData   := sw.status
+      pubToggle := !pubToggle
+      pubDirty  := False
+    }
+    when(sw.changed)(pubDirty := True)
+    switchHost.pubToggle := pubToggle
+    switchHost.pubData   := pubData
+  } }
+
   val hostCtrlDriver = MemMapDriverFiber(addressWidth = 10, dataWidth = 32, driveProc = { factory =>
     factory.drive(riscqResetHostCd, 0)
     factory.read(doneHostCd, 0x50)                     // DONE: bit i = core i has finished
@@ -361,6 +471,23 @@ class PulseTableSoc(
     factory.write(hostWinBaseLo, 72)                        // HOSTWIN_BASE_LO = base[31:0]
     factory.write(hostWinBaseHi, 76, 0)                     // HOSTWIN_BASE_HI[7:0]  = base[39:32]
     factory.write(hostWinEnable, 76, 31)                    // HOSTWIN_BASE_HI[31]   = enable
+    if (slotted) {                                          // program switch (docs/soc/CoreSwitch.md)
+      val h = switchHost
+      factory.readAndWrite(h.stageMask, 0x58)               // RUN_MASK  (next command's run mask)
+      factory.readAndWrite(h.stageSlot, 0x5C)               // RUN_SLOT  (next command's slot word)
+      factory.readAndWrite(h.stageDelay, 0x60)              // SWITCH_DELAY (armed: cycles after completion)
+      factory.nonStopWrite(h.cmdWriteOp, 0)
+      factory.onWrite(0x64)(h.cmdWrite := True)             // SWITCH_CMD: 1 now, 2 arm, 3 disarm
+      factory.read(h.live.count, 0x68)                      // SWITCH_COUNT (reading it latches the times)
+      factory.onRead(0x68)(h.snap := True)
+      factory.read(h.snapRelease(0, 32 bits), 0x6C)         // SWITCH_TIME_LO/HI: refTime at release
+      factory.read(h.snapRelease(32, 32 bits), 0x70)
+      factory.read(h.snapDone(0, 32 bits), 0x74)            // DONE_TIME_LO/HI: completion snapshot
+      factory.read(h.snapDone(32, 32 bits), 0x78)
+      factory.read(h.statusWord, 0x7C)                      // SWITCH_STATUS
+      factory.read(h.live.runMask, 0x80)                    // ACTIVE_MASK
+      factory.read(h.live.slot, 0x84)                       // ACTIVE_SLOT
+    }
   })
   hostCtrlDriver.up.setUpConnection(a = StreamPipe.FULL, d = StreamPipe.FULL)
   hostCtrlDriver.up at SizeMapping(map.hostCtrlBase, map.regionSize) of hostBus

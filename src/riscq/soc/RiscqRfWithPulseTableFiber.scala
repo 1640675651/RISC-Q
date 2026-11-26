@@ -69,7 +69,14 @@ case class RiscqRfWithPulseTableFiber(
     hostWinFifoDepth: Int = 16,   // CC FIFO depth: a shot tail is 2-3 words, so every core can finish
                                   // a shot at once without stalling
     withTestTap: Boolean = false,
-    hubQueueDepth: Int = 16       // ≥ the cores on the board: a same-cycle burst of hub beats never drops
+    hubQueueDepth: Int = 16,      // ≥ the cores on the board: a same-cycle burst of hub beats never drops
+    // the program switch (docs/soc/CoreSwitch.md): program slots in the RAM, and the `idle` level the
+    // switch unit waits for. `idleQuietCycles` is how long the core's channels and its posted down-link
+    // must stay quiet before it counts as idle — it covers the tail the busy levels do not see (the
+    // decoder's last result and the up-link pipes).
+    memSlots: Int = 1,
+    withIdle: Boolean = false,
+    idleQuietCycles: Int = 64
 ) extends Area {
   val w        = dataWidth
   val memDepth = spec.memDepth
@@ -87,7 +94,14 @@ case class RiscqRfWithPulseTableFiber(
     plugins = plugins, riscqCd = riscqCd,
     timeWidth = timeWidth, readoutAccWidth = readoutAccWidth, memDepth = memDepth, memWidth = memWidth,
     memOutReg = memOutReg, putAddrWidth = putAddrWidth, hostWinAddrWidth = hostWinAddrWidth,
-    sinks = eventPlan.allSinks, withTestTap = withTestTap)
+    sinks = eventPlan.allSinks, withTestTap = withTestTap, memSlots = memSlots)
+
+  /** two-slot builds: the slot this core runs from (static while the core runs; the SoC drives it) */
+  val slot = (memSlots > 1) generate UInt(log2Up(memSlots) bits)
+  if (memSlots > 1) {
+    riscvSoc.slot      := slot
+    riscvSoc.coreReset := riscqCd.readResetWire   // this core's own reset (riscqCd is per core here)
+  }
 
   /** The hub's puts for this core (already gated by its mask bit and piped by the parent), merged onto
     * the up-link with the channels' reports. The SoC top drives it. */
@@ -187,9 +201,10 @@ case class RiscqRfWithPulseTableFiber(
           PulseDriveChannel(pulseNum = ch.slots, batchSize = batchSize, dataWidth = w,
             envAddrWidth = envAddrWidth, durWidth = durWidth, timeWidth = timeWidth, memLatency = memLatency,
             prescaleAmp = prescaleAmp, saturate = saturate, phasorMethod = phasorMethod, realOutput = true,
-            queueDepth = spec.queueDepth)
+            queueDepth = spec.queueDepth, withBusy = withIdle)
         case "dio" =>
-          TimedDio(slots = ch.slots, timeWidth = timeWidth, durWidth = durWidth, queueDepth = spec.queueDepth)
+          TimedDio(slots = ch.slots, timeWidth = timeWidth, durWidth = durWidth, queueDepth = spec.queueDepth,
+            withBusy = withIdle)
         case "demod" =>
           // the demod carrier: a scheduled, envelope-shaped complex pulse (a PulseDriveChannel pointed at
           // the decoder). Its posted RF sub-window carries the same fire/freq/table/startTime map as a
@@ -197,7 +212,8 @@ case class RiscqRfWithPulseTableFiber(
           // with the readout window. adcBatch lanes (the ADC batch), not batchSize.
           DemodChannel(pulseNum = ch.slots, batchSize = adcBatch, dataWidth = w,
             envAddrWidth = envAddrWidth, durWidth = durWidth, timeWidth = timeWidth, memLatency = memLatency,
-            prescaleAmp = prescaleAmp, saturate = saturate, phasorMethod = phasorMethod, queueDepth = spec.queueDepth)
+            prescaleAmp = prescaleAmp, saturate = saturate, phasorMethod = phasorMethod, queueDepth = spec.queueDepth,
+            withBusy = withIdle)
       }
       c.setCompositeName(this, s"${ch.name}Channel")
       c.cmd << PutLink.demux(getPipe(riscvSoc.cmd, linkPipe), k * SocSpecMap.rfChStride, SocSpecMap.rfChStride, 16)
@@ -232,6 +248,18 @@ case class RiscqRfWithPulseTableFiber(
     /** This core's system puts (node ≥ localNodes) for the board hub, on their own piped copy. */
     val xput = PutLink.nonLocal(getPipe(riscvSoc.cmd, linkPipe), SocSpecMap.localNodes)
   } }
+
+  // ── idle: nothing of this core's scheduled work is left (docs/soc/CoreSwitch.md) ──
+  // Busy while any channel holds an unplayed queue entry or an open window, or while a posted write is
+  // on its way down the link (seen at RiscvSoc's `cmd`, before the link pipes — so a last play the
+  // program pushed just before raising `done` is never missed). Idle once that has stayed false for
+  // `idleQuietCycles` in a row, which also covers the decoder's last result and the up-link.
+  val idle = withIdle generate dspCd { new Composite(this, "idle") {
+    val busy  = RegNext(posted.channels.flatMap(_.busy).foldLeft(riscvSoc.cmd.valid)(_ || _)) init True
+    val quiet = Reg(UInt(log2Up(idleQuietCycles + 1) bits)) init 0
+    when(busy)(quiet := 0).elsewhen(quiet =/= idleQuietCycles)(quiet := quiet + 1)
+    val level = RegNext(quiet === idleQuietCycles) init False
+  }.level }
 
   // ── datapath handles exported to the rest of the SoC (by channel name / kind, never by position) ──
   def channel(name: String): Channel = posted.channels(spec.index(name))
