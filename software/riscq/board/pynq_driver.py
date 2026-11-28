@@ -201,6 +201,27 @@ class PynqDriver:
         self._check_segments(offs, lens)
         return fastmmio.read_segments(self._fast, self._mmio_ptr, offs, lens)
 
+    @property
+    def has_timeslice(self) -> bool:
+        return self._fast is not None
+
+    def check_segments(self, offs, lens) -> None:
+        """Raise unless every block lies, word-aligned, inside the AXI window. `timeslice` takes
+        arrays its caller has checked with this once, when it built them."""
+        self._check_segments(np.ascontiguousarray(offs, dtype=np.uint64),
+                             np.ascontiguousarray(lens, dtype=np.uint32))
+
+    def timeslice(self, ctl_addr: int) -> int:
+        """Load, start, wait and read back in one native call (fastmmio.c: riscq_mmio_timeslice);
+        `ctl_addr` is the address of its control array."""
+        from riscq.board import fastmmio
+        return fastmmio.timeslice(self._fast, self._mmio_ptr, ctl_addr)
+
+    def pipe_step(self, ctl_addr: int) -> int:
+        """One pipelined timeslice step on a two-slot build (fastmmio.c: riscq_mmio_pipe_step)."""
+        from riscq.board import fastmmio
+        return fastmmio.pipe_step(self._fast, self._mmio_ptr, ctl_addr)
+
     def close(self) -> None:
         """Release the CMA result buffer. Called before a reload so the next driver's
         `pynq.allocate` sees the pool free."""

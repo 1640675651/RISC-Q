@@ -54,6 +54,11 @@ def load():
             fn.restype = None
         lib.riscq_mmio_write_segs_delta.argtypes = (ctypes.c_void_p,) * 6 + (ctypes.c_size_t,)
         lib.riscq_mmio_write_segs_delta.restype = ctypes.c_size_t
+        v, n = ctypes.c_void_p, ctypes.c_size_t
+        lib.riscq_mmio_timeslice.argtypes = (v, v)
+        lib.riscq_mmio_timeslice.restype = ctypes.c_int
+        lib.riscq_mmio_pipe_step.argtypes = (v, v)
+        lib.riscq_mmio_pipe_step.restype = ctypes.c_int
         _lib = lib
         log.info(f"fast MMIO: {so.name}")
     except Exception as e:                       # the Python word loop still works
@@ -95,3 +100,20 @@ def write_segments_delta(lib, base_ptr: int, offs, lens, words, shadow, known) -
     return int(lib.riscq_mmio_write_segs_delta(base_ptr, words.ctypes.data, offs.ctypes.data,
                                                lens.ctypes.data, shadow.ctypes.data,
                                                known.ctypes.data, len(offs)))
+
+
+def timeslice(lib, base_ptr: int, ctl_addr: int) -> int:
+    """A whole timeslice in one call, programs relocated and residency tracked in C. `ctl_addr`
+    is the address of the uint64 control array described in fastmmio.c (riscq_mmio_timeslice); it
+    holds the addresses of every other array, which the caller keeps alive and has checked against
+    the AXI window (`bases`). Block sizes are checked against `bases` in C. Returns 0, 1 (image
+    not in place), 2 (not DONE in time) or 3 (a block does not fit). ctypes releases the GIL for
+    the duration, so other threads run while the cores do."""
+    return int(lib.riscq_mmio_timeslice(base_ptr, ctl_addr))
+
+
+def pipe_step(lib, base_ptr: int, ctl_addr: int) -> int:
+    """One pipelined timeslice step on a two-slot build (fastmmio.c: riscq_mmio_pipe_step): load the
+    next timeslice into the idle slot, arm the switch, wait for it, read the finished timeslice back.
+    Releases the GIL for the duration, like `timeslice`."""
+    return int(lib.riscq_mmio_pipe_step(base_ptr, ctl_addr))
