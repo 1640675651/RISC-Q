@@ -512,7 +512,20 @@ class SocMap:
         return "\n".join(lines)
 
     def gen_linker(self) -> str:
-        """link.ld — one unified RAM region; .text first so entry = 0x80000000; 1 KB stack reserve."""
+        """link.ld — one unified RAM region; .text first so entry = 0x80000000; 1 KB stack reserve.
+        With `self.cal_bytes` set (default 0), the top `cal_bytes` of the RAM are a NOLOAD section
+        `.rqcal` at a fixed address, below which the stack starts: data that is installed on a core
+        once and found at the same address by every program (a resident calibration)."""
+        cal = int(getattr(self, "cal_bytes", 0))
+        if cal:
+            assert cal % 4 == 0 and 0 < cal < self.mem_bytes
+            top = f"""\
+  __stack_top = ORIGIN(RAM) + LENGTH(RAM) - {cal};
+  .rqcal __stack_top (NOLOAD) : {{ KEEP(*(.rqcal*)) }}
+  ASSERT(SIZEOF(.rqcal) <= {cal}, "riscq: resident calibration section overflows its reserve")
+"""
+        else:
+            top = "  __stack_top = ORIGIN(RAM) + LENGTH(RAM);\n"
         return f"""\
 /* GENERATED from SocSpec '{self.params.name}' by riscq.map — do not edit. */
 ENTRY(_start)
@@ -530,7 +543,6 @@ SECTIONS {{
   }} > RAM
   /DISCARD/ : {{ *(.eh_frame*) *(.comment) *(.riscv.attributes) }}
   _end = .;
-  __stack_top = ORIGIN(RAM) + LENGTH(RAM);
-  ASSERT(_end <= __stack_top - 1024, "riscq: program overflows RAM (1 KB stack reserve)")
+{top}  ASSERT(_end <= __stack_top - 1024, "riscq: program overflows RAM (1 KB stack reserve)")
 }}
 """

@@ -44,9 +44,13 @@ class _Emitter:
             for n in k.params:
                 w(f"volatile int32_t RQ_PARAM {n} = 0;")
         if k.tables:
-            w("/* pulse tables (.data, host-retunable by name) — filled by riscq.run */")
+            w("/* pulse tables (.data, host-retunable by name) — filled by riscq.run. A user header may")
+            w(" * define RQ_TABLE to place them elsewhere (e.g. a resident calibration section). */")
+            w("#ifndef RQ_TABLE")
+            w("#define RQ_TABLE RQ_PARAM")
+            w("#endif")
             for t in k.tables:
-                w(f"volatile struct rq_slot {t.name}[{t.count}] RQ_PARAM = {{0}};")
+                w(f"volatile struct rq_slot {t.name}[{t.count}] RQ_TABLE = {{0}};")
         inputs = [(n, s) for n, s in k.arrays.items() if n in k.input_arrays]
         outputs = [(n, s) for n, s in k.arrays.items()
                    if n not in k.input_arrays and n not in k.host_arrays]
