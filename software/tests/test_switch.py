@@ -11,8 +11,8 @@ import pytest
 
 from riscq import run as rq
 from riscq.build import Program, compile_c
-from riscq.lang import Array, ParamTable, compile_kernel, kernel
-from riscq.map import LEAD
+from riscq.lang import Array, ParamTable, comptime, compile_kernel, export, kernel
+from riscq.map import HOLD_LEAD, LEAD
 from riscq.pulses import Pulse, envelopes
 
 pytestmark = pytest.mark.cosim
@@ -63,15 +63,16 @@ def _gate_table():
 
 
 @kernel
-def k_tail(gate: ParamTable, out: Array, n: int, step: int, span: int):
+def k_tail(gate: comptime[ParamTable], out: export[Array], n: export[int], step: export[int],
+           span: export[int]):
     """Queue n gate pulses far in the future and return at once: the job is `done` while its
     pulses are still waiting in the timed queues."""
     init_pulse_params(gate.pulses)  # noqa: F821
-    set_freq(gate, gate.freq)  # noqa: F821
+    set_freq(gate.ch, gate.freq)  # noqa: F821
     t = now() + LEAD + span  # noqa: F821
     out[0] = t
     for i in range(n):
-        play(gate, gate["p"], t)  # noqa: F821
+        play(gate.ch, gate["p"], t)  # noqa: F821
         t = t + step
     out[1] = t
 
@@ -282,3 +283,92 @@ def test_legacy_reset_still_works(cosim_s2):
     prog = Program.from_image(compile_c(FILL_SRC, m))
     res = rq.run(drv, m, {0: prog}, params={0: {"seed": 9}}, results=["out"])
     assert list(res[0]["out"]) == [9 * 3 + i for i in range(8)]
+
+
+# ── the in-stream hold (PutBridge) with the switch unit ──────────────────────────────────────────
+
+@kernel
+def k_held(gate: comptime[ParamTable], out: export[Array], n: export[int], step: export[int],
+           span: export[int]):
+    """As k_tail, but the plays sit behind an in-stream hold: they leave the core HOLD_LEAD before
+    the first pulse. The program's RAM stores and its exit wait for the held puts."""
+    init_pulse_params(gate.pulses)  # noqa: F821
+    set_freq(gate.ch, gate.freq)  # noqa: F821
+    t = now() + LEAD + span  # noqa: F821
+    out[0] = t
+    hold_puts_until(t - HOLD_LEAD)  # noqa: F821
+    for i in range(n):
+        play(gate.ch, gate["p"], t)  # noqa: F821
+        t = t + step
+    out[1] = t
+
+
+@kernel
+def k_stuck(gate: comptime[ParamTable], out: export[Array], far: export[int]):
+    """Holds the put stream for `far` batches with a play behind it, then never ends."""
+    init_pulse_params(gate.pulses)  # noqa: F821
+    set_freq(gate.ch, gate.freq)  # noqa: F821
+    t = now() + far  # noqa: F821
+    hold_puts_until(t)  # noqa: F821
+    play(gate.ch, gate["p"], t + HOLD_LEAD)  # noqa: F821
+    while far != 0:
+        pass
+
+
+def test_switch_waits_for_held_puts(cosim_s2):
+    """A job whose plays sit behind an in-stream hold is switched out only after the hold has
+    released and the held pulses have started: `done` follows the last held put, and the idle
+    condition covers the queued pulses."""
+    drv, m = cosim_s2
+    _quiesce(drv, m)
+    span, n, step = 3000, 4, 300
+    held = compile_kernel(k_held, m, tables=dict(gate=_gate_table()), out=Array(2),
+                          n=n, step=step, span=span)
+    fill = Program.from_image(compile_c(FILL_SRC, m))
+    rq.load_program(drv, m, 0, held.image, slot=0)
+    rq.load_envelopes(drv, m, 0, held)
+    rq.load_tables(drv, m, 0, held)
+    _load(drv, m, 0, fill, 1, {"seed": 5})
+    before = rq.switch_status(drv, m)["count"]
+    rq.wait_switch_ack(drv, m, rq.switch_now(drv, m, {0: 0}))
+    rq.wait_switch_ack(drv, m, rq.arm_switch(drv, m, {0: 1}))
+    for _ in range(400):
+        st = rq.switch_status(drv, m)
+        if st["count"] == before + 2 and not st["switching"]:
+            break
+        drv.sim.advance(500)
+    assert st["count"] == before + 2, st
+    t_first, t_end = (int(x) for x in rq.read_array(drv, m, 0, held, "out", slot=0))
+    assert t_end == t_first + n * step
+    # the job is done only once its held puts have left the core
+    assert st["done_time"] >= t_first - HOLD_LEAD, (st, t_first)
+    # ... and the switch waits for the last of them to start
+    assert st["release_time"] >= t_first + (n - 1) * step, (st, t_first)
+    assert _wait_done(drv, m, [0]) & 1
+    assert list(rq.read_array(drv, m, 0, fill, "out", slot=1)) == [5 * 3 + i for i in range(8)]
+
+
+def test_forced_switch_clears_a_pending_hold(cosim_s2):
+    """A core switched out by force while its put stream is held starts the next program with
+    nothing held: the hold lives in the core's reset domain. The next program's plays leave at
+    once and it finishes long before the old hold would have released."""
+    drv, m = cosim_s2
+    _quiesce(drv, m)
+    far = 2_000_000
+    stuck = compile_kernel(k_stuck, m, tables=dict(gate=_gate_table()), out=Array(2), far=far)
+    span, n, step = 500, 4, 300
+    tail = compile_kernel(k_tail, m, tables=dict(gate=_gate_table()), out=Array(2),
+                          n=n, step=step, span=span)
+    rq.load_program(drv, m, 0, stuck.image, slot=0)
+    rq.load_envelopes(drv, m, 0, stuck)
+    rq.load_tables(drv, m, 0, stuck)
+    rq.load_program(drv, m, 0, tail.image, slot=1)
+    rq.wait_switch_ack(drv, m, rq.switch_now(drv, m, {0: 0}))
+    drv.sim.advance(2000)                                    # the hold is in place, the play behind it
+    t_sw = rq.switch_status(drv, m)["release_time"]
+    rq.wait_switch_ack(drv, m, rq.switch_now(drv, m, {0: 1}))
+    assert _wait_done(drv, m, [0], timeout=200_000) & 1      # far sooner than `far`
+    st = rq.switch_status(drv, m)
+    t_first, t_end = (int(x) for x in rq.read_array(drv, m, 0, tail, "out", slot=1))
+    assert t_end == t_first + n * step
+    assert t_first < t_sw + far // 2, (t_first, t_sw)       # it ran now, not when the old hold ended

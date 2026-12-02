@@ -1,6 +1,7 @@
 # ---- Validate, generate the HDL wrapper, add constraints, set the top ------------------------------
 validate_bd_design
 set WR_BUILD [llength [get_bd_ports -quiet wrRefClkP]]   ;# White Rabbit ports present? (query pre-close)
+set RFB_BUILD [llength [get_bd_ports -quiet rfb_o]]      ;# RF-board GPIO ports present (RISCQ_RFB=1)?
 
 make_wrapper -files [get_files $BD_NAME.bd] -top -import -force
 generate_target all [get_files $BD_NAME.bd]
@@ -26,6 +27,10 @@ if {[file exists $SCRIPT_DIR/constraints-zcu216.xdc]} {
     puts "\[bd-finalize\] dspClk ${DSP_FREQ} Hz → clock periods $_per ns ($_xdc)"
   }
   add_files -fileset constrs_1 -norecurse $_xdc
+}
+# RF-board builds (the BD grew rfb_* ports): the QICK RF board's DB_1V8_* pins
+if {$RFB_BUILD && [file exists $SCRIPT_DIR/constraints-rfb.xdc]} {
+  add_files -fileset constrs_1 -norecurse $SCRIPT_DIR/constraints-rfb.xdc
 }
 # White Rabbit builds (the BD grew wr* ports in bd-build.tcl): GTY placement + link clocks
 if {$WR_BUILD && [file exists $SCRIPT_DIR/constraints-wr.xdc]} {

@@ -32,6 +32,7 @@
 #   RISCQ_SKIP_GEN=1   ./build-riscvsoc-bd.sh # reuse the RTL already in the build dir (skip mill)
 #   RISCQ_PROJ_NAME=foo ./build-riscvsoc-bd.sh # build into <repo>/build/foo (parallel designs)
 #   ./build-riscvsoc-bd.sh RISCQ_PROJ_NAME=foo  # the same, settings as arguments
+#   RISCQ_RFB=1        ./build-riscvsoc-bd.sh # + the QICK RF-board GPIO (riscq/board/rfboard.py)
 #
 # Env: RISCQ_VIVADO_BIN, RISCQ_CONFIG (default software/configs/zcu216-14q.json), RISCQ_SKIP_GEN,
 #   RISCQ_RUN_BITSTREAM (default 1 — bitstream + xsa; set 0 for impl-only),
