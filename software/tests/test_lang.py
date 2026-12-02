@@ -267,9 +267,11 @@ def test_spec_rabi_kernel_compiles(m):
     assert "volatile int32_t counts[31];" in c
     assert prog.arrays == {"counts": 31}
 
-    # each live table -> a .data struct rq_slot[]; NO compiler prologue (main opens with the body)
-    assert "volatile struct rq_slot gate[2] RQ_PARAM = {0};" in c
-    assert "volatile struct rq_slot ro[1] RQ_PARAM = {0};" in c
+    # each live table -> a struct rq_slot[] placed by RQ_TABLE, which defaults to RQ_PARAM (.data)
+    # unless a user header defines it; NO compiler prologue (main opens with the body)
+    assert "#ifndef RQ_TABLE\n#define RQ_TABLE RQ_PARAM\n#endif" in c
+    assert "volatile struct rq_slot gate[2] RQ_TABLE = {0};" in c
+    assert "volatile struct rq_slot ro[1] RQ_TABLE = {0};" in c
     assert "set_start(" not in c, "no implicit prologue — the kernel programs the table itself"
 
     # the four table surfaces fold: .pulses -> triple, table -> RF_CHi base, .freq -> code,
