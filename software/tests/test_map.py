@@ -194,6 +194,8 @@ def test_generated_linker_values():
     ld = _map("sim-2q").gen_linker()
     assert "ORIGIN = 0x80000000, LENGTH = 16384" in ld
     assert ".text" in ld and "KEEP(*(.text.init))" in ld
+    # start-up code, then the runtime helpers, then the program's own code
+    assert "KEEP(*(.text.init)) *(.text.rqlib*) *(.text*)" in ld
     assert "__stack_top" in ld and "ASSERT" in ld
 
 

@@ -533,6 +533,10 @@ class SocMap:
 
     def gen_linker(self) -> str:
         """link.ld — one unified RAM region; .text first so entry = 0x80000000; 1 KB stack reserve.
+        Inside .text: the start-up code, then the runtime helpers every program carries
+        (.text.rqlib: fw/muldiv.c), then the program's own code. Code that is the same in every
+        program is thereby also at the same address in every program, whatever the program's
+        length, and a loader that writes only the words that changed leaves it alone.
         With `self.cal_bytes` set (default 0), the top `cal_bytes` of the RAM are a NOLOAD section
         `.rqcal` at a fixed address, below which the stack starts: data that is installed on a core
         once and found at the same address by every program (a resident calibration)."""
@@ -551,7 +555,7 @@ class SocMap:
 ENTRY(_start)
 MEMORY {{ RAM (rwx) : ORIGIN = 0x{MEM_BASE:x}, LENGTH = {self.mem_bytes} }}
 SECTIONS {{
-  .text   : {{ KEEP(*(.text.init)) *(.text*) }} > RAM
+  .text   : {{ KEEP(*(.text.init)) *(.text.rqlib*) *(.text*) }} > RAM
   .rodata : {{ *(.rodata*) *(.srodata*) }} > RAM
   .data   : {{ *(.data*) *(.sdata*) }} > RAM
   .bss (NOLOAD) : {{

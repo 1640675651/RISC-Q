@@ -82,6 +82,21 @@ def test_libgcc_multiply_links(m, tmp_path, monkeypatch):
     assert "c" in img.symbols
 
 
+def test_runtime_helpers_sit_before_the_program(m, tmp_path, monkeypatch):
+    """The mul/div helpers come right after the start-up code and before main (link.ld:
+    .text.rqlib), so their address, and their bytes, do not depend on the program."""
+    monkeypatch.setattr(build, "BUILD_ROOT", tmp_path)
+    helpers = ("__mulsi3", "__udivsi3", "__umodsi3", "__divsi3", "__modsi3")
+    a = compile_c(TRIVIAL, m)
+    b = compile_c(TRIVIAL.replace("return 0;", "for (int i = 0; i < 8; i++) out[i] ^= seed * i;\n    return 0;"), m)
+    assert a.symbols["main"][1] != b.symbols["main"][1]             # two programs of different length
+    lo = min(a.symbols[h][0] for h in helpers)
+    hi = max(a.symbols[h][0] + a.symbols[h][1] for h in helpers)
+    assert a.symbols["_start"][0] == MEM_BASE < lo and hi <= a.symbols["main"][0]
+    assert all(a.symbols[h] == b.symbols[h] for h in helpers)
+    assert a.data[lo - MEM_BASE:hi - MEM_BASE] == b.data[lo - MEM_BASE:hi - MEM_BASE]
+
+
 def test_extra_headers(m, tmp_path, monkeypatch):
     monkeypatch.setattr(build, "BUILD_ROOT", tmp_path)
     src = '#include "riscq.h"\n#include "user_ops.h"\nvolatile int32_t r;\nint main(void){ r = user_op(); return 0; }'
