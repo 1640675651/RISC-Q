@@ -98,6 +98,10 @@ size_t riscq_mmio_write_segs_delta(uint8_t *base, const uint32_t *words, const u
  *   [11] word offsets of the run parameters (uint64)  [12] how many
  *   [13] word offset of the magic word  [14] of the timestamps  [15] first stamp  [16] counter
  *   [17] its id (not 0, not ~0)  [18] id of its envelope contents  [19] bytes of a full load
+ *   [20] patch words  [21] their word offsets in the core RAM (uint64)  [22] lengths (uint32)  [23] count
+ *        blocks written over the image after it, in the same load: what makes the program right
+ *        for the position it is placed on (its schedule, the pulse rows of its couplers). A program
+ *        placed elsewhere is another template (another id) that shares the image arrays.
  * Returns 0, 1 (an image is not in place: nothing was started), 2 (not DONE in time: the cores
  * are left running for the caller to inspect) or 3 (a block does not fit its memory: nothing was
  * started; blocks before it were written).
@@ -130,6 +134,25 @@ static long write_rel(uint8_t *base, const uint64_t *bases, uint64_t nreg, uint6
         volatile uint32_t *dst = (volatile uint32_t *)(base + b[0] + 4 * offs[s]);
         uint32_t *sh = (uint32_t *)(uintptr_t)b[1] + offs[s];
         uint8_t *kn = (uint8_t *)(uintptr_t)b[2] + offs[s];
+        for (uint32_t i = 0; i < lens[s]; i++) {
+            uint32_t w = *words++;
+            if (!kn[i] || sh[i] != w) { dst[i] = w; sh[i] = w; kn[i] = 1; written++; }
+        }
+    }
+    return written;
+}
+
+/* A template's patch blocks onto one core's RAM (`ram`: its row of bases); -1 if a block does not fit. */
+static long write_patch(uint8_t *base, const uint64_t *ram, const uint64_t *t) {
+    const uint32_t *words = (const uint32_t *)(uintptr_t)t[20];
+    const uint64_t *offs = (const uint64_t *)(uintptr_t)t[21];
+    const uint32_t *lens = (const uint32_t *)(uintptr_t)t[22];
+    long written = 0;
+    for (uint64_t s = 0; s < t[23]; s++) {
+        if (offs[s] + lens[s] > ram[3]) return -1;
+        volatile uint32_t *dst = (volatile uint32_t *)(base + ram[0] + 4 * offs[s]);
+        uint32_t *sh = (uint32_t *)(uintptr_t)ram[1] + offs[s];
+        uint8_t *kn = (uint8_t *)(uintptr_t)ram[2] + offs[s];
         for (uint32_t i = 0; i < lens[s]; i++) {
             uint32_t w = *words++;
             if (!kn[i] || sh[i] != w) { dst[i] = w; sh[i] = w; kn[i] = 1; written++; }
@@ -172,6 +195,11 @@ int riscq_mmio_timeslice(uint8_t *base, const uint64_t *ctl) {
         long w = write_rel(base, bases, nreg, core, t);
         if (w < 0) { info[2] = i; return 3; }
         wrote += (uint64_t)w;
+        if (t[23]) {                                     /* the position's patches, over the image */
+            w = write_patch(base, ram, t);
+            if (w < 0) { info[2] = i; return 3; }
+            wrote += (uint64_t)w;
+        }
         if (t[9] && envlib[core] != t[18]) {             /* the gate library changes: in practice once */
             envlib[core] = 0;
             w = write_rel(base, bases, nreg, core, t + 5);
@@ -341,6 +369,11 @@ int riscq_mmio_pipe_step(uint8_t *base, const uint64_t *ctl) {
         long w = write_rel(base, bases, nreg, core, t);
         if (w < 0) { info[2] = i; return 3; }
         wrote += (uint64_t)w;
+        if (t[23]) {                                     /* the position's patches, over the image */
+            w = write_patch(base, ram, t);
+            if (w < 0) { info[2] = i; return 3; }
+            wrote += (uint64_t)w;
+        }
         resident[core] = t[17];
         info[3]++;
         info[9] += t[19];
