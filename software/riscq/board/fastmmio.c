@@ -97,6 +97,9 @@ size_t riscq_mmio_write_segs_delta(uint8_t *base, const uint32_t *words, const u
  *   [10] image end (words): past it, what the RAM holds is not what the host last wrote
  *   [11] word offsets of the run parameters (uint64)  [12] how many
  *   [13] word offset of the magic word  [14] of the timestamps  [15] first stamp  [16] counter
+ *        the word before the magic is the program's status word (start.S: __rq_status); the
+ *        program writes it when it starts and when it ends, so it is the one word of the image
+ *        the RAM does not keep as the host wrote it, and a load leaves it marked unknown
  *   [17] its id (not 0, not ~0)  [18] id of its envelope contents  [19] bytes of a full load
  *   [20] patch words  [21] their word offsets in the core RAM (uint64)  [22] lengths (uint32)  [23] count
  *        blocks written over the image after it, in the same load: what makes the program right
@@ -118,6 +121,13 @@ static void sleep_ns(uint64_t ns) {
 }
 
 #define BASE_OF(core, reg) (bases + ((core) * nreg + (reg)) * 4)
+
+/* The status word of the program just loaded: the program overwrites it (RUNNING, then DONE | exit
+ * code), so the shadow must not claim to know it. Without this a later program whose image holds 0
+ * at that offset (a zero start time, a zero parameter) would keep the old program's DONE word. */
+static inline void forget_status(const uint64_t *ram, const uint64_t *t) {
+    if (t[13] && t[13] - 1 < ram[3]) ((uint8_t *)(uintptr_t)ram[2])[t[13] - 1] = 0;
+}
 
 /* One group of a template (the image, or the envelopes) onto one core; -1 if a block does not fit. */
 static long write_rel(uint8_t *base, const uint64_t *bases, uint64_t nreg, uint64_t core,
@@ -208,6 +218,7 @@ int riscq_mmio_timeslice(uint8_t *base, const uint64_t *ctl) {
             envlib[core] = t[18];
             info[6]++;
         }
+        forget_status(ram, t);
         resident[core] = t[17];
         info[4]++;
         info[7] += t[19];
@@ -374,6 +385,7 @@ int riscq_mmio_pipe_step(uint8_t *base, const uint64_t *ctl) {
             if (w < 0) { info[2] = i; return 3; }
             wrote += (uint64_t)w;
         }
+        forget_status(ram, t);
         resident[core] = t[17];
         info[3]++;
         info[9] += t[19];
